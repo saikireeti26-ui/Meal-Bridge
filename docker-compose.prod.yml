@@ -1,0 +1,248 @@
+version: '3.8'
+
+# ============================================
+# Meal Bridge Production Docker Compose
+# ============================================
+# Usage: docker-compose -f docker-compose.prod.yml up -d
+
+services:
+  # ============================================
+  # PostgreSQL Database
+  # ============================================
+  db:
+    image: postgres:16-alpine
+    container_name: meal_bridge_db
+    environment:
+      POSTGRES_DB: ${DB_NAME:-meal_bridge_db}
+      POSTGRES_USER: ${DB_USER:-meal_bridge_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-meal_bridge_user}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - meal_bridge_network
+    restart: unless-stopped
+
+  # ============================================
+  # Redis Cache & Message Broker
+  # ============================================
+  redis:
+    image: redis:7-alpine
+    container_name: meal_bridge_redis
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-changeMe123}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - meal_bridge_network
+    restart: unless-stopped
+
+  # ============================================
+  # Django Backend API
+  # ============================================
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meal_bridge_backend
+    command: >
+      sh -c "
+      python Meal\ Bridge/Food/manage.py migrate &&
+      python Meal\ Bridge/Food/manage.py collectstatic --noinput &&
+      gunicorn --bind 0.0.0.0:8000 --workers 4 --worker-class sync --timeout 120 foodsave_config.wsgi:application
+      "
+    environment:
+      - DJANGO_SETTINGS_MODULE=foodsave_config.settings_production
+      - SECRET_KEY=${SECRET_KEY}
+      - DEBUG=${DEBUG:-False}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-localhost}
+      - DB_NAME=${DB_NAME:-meal_bridge_db}
+      - DB_USER=${DB_USER:-meal_bridge_user}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=db
+      - DB_PORT=5432
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/2
+      - CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME}
+      - CLOUDINARY_API_KEY=${CLOUDINARY_API_KEY}
+      - CLOUDINARY_API_SECRET=${CLOUDINARY_API_SECRET}
+      - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID}
+      - RAZORPAY_KEY_SECRET=${RAZORPAY_KEY_SECRET}
+      - EMAIL_HOST=${EMAIL_HOST}
+      - EMAIL_PORT=${EMAIL_PORT}
+      - EMAIL_USE_TLS=${EMAIL_USE_TLS}
+      - EMAIL_HOST_USER=${EMAIL_HOST_USER}
+      - EMAIL_HOST_PASSWORD=${EMAIL_HOST_PASSWORD}
+      - SENTRY_DSN=${SENTRY_DSN}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+    volumes:
+      - ./Meal\ Bridge/Food:/app/Meal\ Bridge/Food
+      - static_volume:/app/staticfiles
+      - media_volume:/app/media
+      - logs_volume:/app/logs
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - meal_bridge_network
+    restart: unless-stopped
+
+  # ============================================
+  # Celery Worker (Async Tasks)
+  # ============================================
+  celery:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meal_bridge_celery
+    command: >
+      celery -A foodsave_config worker 
+      --loglevel=info 
+      --concurrency=4 
+      --time-limit=600 
+      --soft-time-limit=580
+    environment:
+      - DJANGO_SETTINGS_MODULE=foodsave_config.settings_production
+      - SECRET_KEY=${SECRET_KEY}
+      - DB_NAME=${DB_NAME:-meal_bridge_db}
+      - DB_USER=${DB_USER:-meal_bridge_user}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=db
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/1
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/2
+    volumes:
+      - ./Meal\ Bridge/Food:/app/Meal\ Bridge/Food
+      - logs_volume:/app/logs
+    depends_on:
+      - backend
+      - redis
+    networks:
+      - meal_bridge_network
+    restart: unless-stopped
+
+  # ============================================
+  # Celery Beat (Scheduled Tasks)
+  # ============================================
+  celery-beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meal_bridge_celery_beat
+    command: >
+      celery -A foodsave_config beat 
+      --loglevel=info 
+      --scheduler=django_celery_beat.schedulers:DatabaseScheduler
+    environment:
+      - DJANGO_SETTINGS_MODULE=foodsave_config.settings_production
+      - SECRET_KEY=${SECRET_KEY}
+      - DB_NAME=${DB_NAME:-meal_bridge_db}
+      - DB_USER=${DB_USER:-meal_bridge_user}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=db
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/1
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-changeMe123}@redis:6379/2
+    volumes:
+      - ./Meal\ Bridge/Food:/app/Meal\ Bridge/Food
+      - logs_volume:/app/logs
+    depends_on:
+      - backend
+      - redis
+    networks:
+      - meal_bridge_network
+    restart: unless-stopped
+
+  # ============================================
+  # Nginx Reverse Proxy
+  # ============================================
+  nginx:
+    image: nginx:alpine
+    container_name: meal_bridge_nginx
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./frontend/dist:/usr/share/nginx/html:ro
+      - static_volume:/app/staticfiles:ro
+      - media_volume:/app/media:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - nginx_logs:/var/log/nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - meal_bridge_network
+    restart: unless-stopped
+
+  # ============================================
+  # MongoDB (Optional)
+  # ============================================
+  # mongodb:
+  #   image: mongo:7
+  #   container_name: meal_bridge_mongodb
+  #   environment:
+  #     MONGO_INITDB_ROOT_USERNAME: ${MONGODB_USER:-admin}
+  #     MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD}
+  #   volumes:
+  #     - mongodb_data:/data/db
+  #   ports:
+  #     - "27017:27017"
+  #   networks:
+  #     - meal_bridge_network
+  #   restart: unless-stopped
+
+# ============================================
+# Networks
+# ============================================
+networks:
+  meal_bridge_network:
+    driver: bridge
+
+# ============================================
+# Volumes
+# ============================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  static_volume:
+    driver: local
+  media_volume:
+    driver: local
+  logs_volume:
+    driver: local
+  nginx_logs:
+    driver: local
+  # mongodb_data:
+  #   driver: local
